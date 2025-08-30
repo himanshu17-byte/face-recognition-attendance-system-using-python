@@ -1,0 +1,281 @@
+# app.py
+import streamlit as st
+import cv2
+import os
+from pathlib import Path
+import pandas as pd
+import numpy as np
+from datetime import datetime
+import csv
+
+# ------------------------------
+# Configuration & paths
+# ------------------------------
+BASE_DIR = Path(__file__).parent
+TRAINING_DIR = BASE_DIR / "TrainingImage"
+STUDENT_CSV_DIR = BASE_DIR / "StudentDetails"
+STUDENT_CSV = STUDENT_CSV_DIR / "studentdetails.csv"
+HAAR_CASCADE = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+TRAINER_DIR = BASE_DIR / "trainer"
+TRAINER_FILE = TRAINER_DIR / "trainer.yml"
+ATTEND_DIR = BASE_DIR / "Attendance"
+
+# Ensure directories exist
+TRAINING_DIR.mkdir(exist_ok=True, parents=True)
+STUDENT_CSV_DIR.mkdir(exist_ok=True, parents=True)
+TRAINER_DIR.mkdir(exist_ok=True, parents=True)
+ATTEND_DIR.mkdir(exist_ok=True, parents=True)
+
+# Create studentdetails.csv if not exist
+if not STUDENT_CSV.exists():
+    with open(STUDENT_CSV, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Enrollment", "Name"])
+
+# ------------------------------
+# Helper functions
+# ------------------------------
+def add_student_record(enroll, name):
+    df = pd.read_csv(STUDENT_CSV)
+    if not ((df["Enrollment"] == enroll) & (df["Name"] == name)).any():
+        with open(STUDENT_CSV, "a", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([enroll, name])
+
+def load_students():
+    df = pd.read_csv(STUDENT_CSV)
+    return {int(row["Enrollment"]): row["Name"] for _, row in df.iterrows()}
+
+def capture_images(enroll, name, samples=50):
+    directory = TRAINING_DIR / f"{enroll}_{name}"
+    if directory.exists():
+        raise FileExistsError("This student folder already exists.")
+    directory.mkdir(parents=True, exist_ok=False)
+
+    cam = cv2.VideoCapture(0)
+    detector = cv2.CascadeClassifier(HAAR_CASCADE)
+    sampleNum = 0
+    st_frame = st.empty()
+    stop = st.checkbox("Stop Capture", key="stop_capture")
+
+    while True:
+        ret, img = cam.read()
+        if not ret:
+            break
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        faces = detector.detectMultiScale(gray, 1.3, 5)
+        for (x, y, w, h) in faces:
+            sampleNum += 1
+            face_img = gray[y:y+h, x:x+w]
+            fname = directory / f"{name}_{enroll}_{sampleNum}.jpg"
+            cv2.imwrite(str(fname), face_img)
+            cv2.rectangle(img, (x, y), (x+w, y+h), (255, 0, 0), 2)
+            cv2.putText(img, f"Count: {sampleNum}/{samples}", (x, y-10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,0,0), 2)
+
+        st_frame.image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), channels="RGB")
+        if sampleNum >= samples or stop:
+            break
+
+    cam.release()
+    add_student_record(enroll, name)
+    return sampleNum
+
+def get_images_and_labels(path):
+    image_paths = []
+    for root, _, files in os.walk(path):
+        for f in files:
+            if f.lower().endswith(("jpg", "png", "jpeg")):
+                image_paths.append(os.path.join(root, f))
+    face_samples, ids = [], []
+    for imagePath in image_paths:
+        pil_img = cv2.imread(imagePath, cv2.IMREAD_GRAYSCALE)
+        if pil_img is None:
+            continue
+        basename = os.path.basename(imagePath)
+        parts = basename.split("_")
+        if len(parts) >= 2 and parts[-2].isdigit():
+            id = int(parts[-2])
+        else:
+            dir_name = os.path.basename(os.path.dirname(imagePath))
+            if "_" in dir_name and dir_name.split("_")[0].isdigit():
+                id = int(dir_name.split("_")[0])
+            else:
+                continue
+        faces = cv2.CascadeClassifier(HAAR_CASCADE).detectMultiScale(pil_img)
+        if len(faces) == 0:
+            face_samples.append(pil_img)
+            ids.append(id)
+        else:
+            for (x, y, w, h) in faces:
+                face_samples.append(pil_img[y:y+h, x:x+w])
+                ids.append(id)
+    return face_samples, ids
+
+def train_model():
+    if not hasattr(cv2, "face"):
+        raise ImportError("cv2.face module not found. Install opencv-contrib-python.")
+
+    recognizer = cv2.face.LBPHFaceRecognizer_create()
+    faces, ids = get_images_and_labels(str(TRAINING_DIR))
+    if len(faces) == 0:
+        raise RuntimeError("No training images found. Register some students first.")
+
+    recognizer.train(faces, np.array(ids))
+    TRAINER_DIR.mkdir(parents=True, exist_ok=True)
+    recognizer.write(str(TRAINER_FILE))
+    return len(set(ids)), len(faces)
+
+def ensure_subject_dir(subject):
+    subj_dir = ATTEND_DIR / subject
+    subj_dir.mkdir(parents=True, exist_ok=True)
+    return subj_dir
+
+def mark_attendance(subject, enroll, name):
+    subj_dir = ensure_subject_dir(subject)
+    file_date = datetime.now().strftime("%Y-%m-%d")
+    csvfile = subj_dir / f"{subject}_{file_date}.csv"
+    if not csvfile.exists():
+        with open(csvfile, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Enrollment", "Name", "Time"])
+    df = pd.read_csv(csvfile)
+    now = datetime.now().strftime("%H:%M:%S")
+    if not ((df["Enrollment"] == enroll) & (df["Name"] == name)).any():
+        with open(csvfile, "a", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([enroll, name, now])
+    return csvfile
+
+def live_recognition_loop(subject, conf_threshold=60):
+    if not TRAINER_FILE.exists():
+        st.error("No trained model found. Train the model first.")
+        return
+    recognizer = cv2.face.LBPHFaceRecognizer_create()
+    recognizer.read(str(TRAINER_FILE))
+    students = load_students()
+    cam = cv2.VideoCapture(0)
+    detector = cv2.CascadeClassifier(HAAR_CASCADE)
+    st_frame = st.empty()
+    recognized = set()
+    stop = st.checkbox("Stop Camera", key="stop_camera")
+
+    while True:
+        ret, img = cam.read()
+        if not ret:
+            break
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        faces = detector.detectMultiScale(gray, 1.2, 5)
+        for (x, y, w, h) in faces:
+            face_gray = gray[y:y+h, x:x+w]
+            try:
+                id_pred, confidence = recognizer.predict(face_gray)
+            except Exception:
+                continue
+            if confidence < conf_threshold:
+                name = students.get(int(id_pred), "Unknown")
+                cv2.putText(img, f"{name} ({id_pred})", (x, y-10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,0), 2)
+                cv2.rectangle(img, (x, y), (x+w, y+h), (0,255,0), 2)
+                if (id_pred, name) not in recognized:
+                    mark_attendance(subject, id_pred, name)
+                    recognized.add((id_pred, name))
+            else:
+                cv2.putText(img, "Unknown", (x, y-10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
+                cv2.rectangle(img, (x, y), (x+w, y+h), (0,0,255), 2)
+
+        st_frame.image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), channels="RGB")
+        if stop:
+            break
+
+    cam.release()
+    st.success("Recognition stopped. Attendance recorded.")
+
+def view_attendance_table(subject, date_str=None):
+    subj_dir = ATTEND_DIR / subject
+    if not subj_dir.exists():
+        st.warning("No records for this subject.")
+        return
+    if date_str is None:
+        files = sorted([f for f in subj_dir.glob(f"{subject}_*.csv")])
+        if not files:
+            st.warning("No attendance files for this subject.")
+            return
+        df = pd.read_csv(files[-1])
+        st.write(f"Showing latest: {files[-1].name}")
+        st.dataframe(df)
+        st.download_button("Download CSV", data=df.to_csv(index=False).encode("utf-8"),
+                           file_name=files[-1].name, mime="text/csv")
+    else:
+        csvfile = subj_dir / f"{subject}_{date_str}.csv"
+        if not csvfile.exists():
+            st.warning("No attendance file for this date.")
+            return
+        df = pd.read_csv(csvfile)
+        st.dataframe(df)
+        st.download_button("Download CSV", data=df.to_csv(index=False).encode("utf-8"),
+                           file_name=csvfile.name, mime="text/csv")
+
+# ------------------------------
+# Streamlit UI
+# ------------------------------
+st.set_page_config(page_title="Face Attendance", layout="centered")
+st.title("Face Recognition Attendance System")
+
+menu = st.sidebar.selectbox("Menu", ["Register", "Train Model", "Mark Attendance (Live)", "View Attendance", "Help"])
+
+if menu == "Register":
+    st.header("Register new student")
+    with st.form("register_form"):
+        enroll = st.text_input("Enrollment (numeric)")
+        name = st.text_input("Name")
+        samples = st.slider("Number of images to capture", 20, 100, 50, 5)
+        submitted = st.form_submit_button("Start Capture")
+    if submitted:
+        if not enroll.isdigit() or name.strip() == "":
+            st.error("Please provide a numeric enrollment and a name.")
+        else:
+            try:
+                n = capture_images(int(enroll), name.strip(), samples)
+                st.success(f"Captured {n} images for {name.strip()} ({enroll})")
+            except Exception as e:
+                st.error(f"Capture error: {e}")
+
+elif menu == "Train Model":
+    st.header("Train Model")
+    if st.button("Train"):
+        try:
+            n_subjects, n_images = train_model()
+            st.success(f"Training complete. Subjects: {n_subjects}, Images used: {n_images}")
+        except Exception as e:
+            st.error(f"Training failed: {e}")
+
+elif menu == "Mark Attendance (Live)":
+    st.header("Live recognition & mark attendance")
+    subject = st.text_input("Enter Subject Name")
+    conf_threshold = st.slider("Confidence threshold", 30, 100, 60)
+    if st.button("Start Recognition"):
+        if subject.strip() == "":
+            st.error("Enter a subject name first.")
+        else:
+            live_recognition_loop(subject.strip(), conf_threshold)
+
+elif menu == "View Attendance":
+    st.header("View attendance for a subject")
+    subject = st.text_input("Subject name")
+    date_pick = st.text_input("Optional date (YYYY-MM-DD)")
+    if st.button("Show Attendance"):
+        if subject.strip() == "":
+            st.error("Enter a subject name.")
+        else:
+            view_attendance_table(subject.strip(), date_pick.strip() if date_pick else None)
+
+elif menu == "Help":
+    st.header("How this works")
+    st.markdown("""
+    - **Register**: capture several face crops for each student.  
+    - **Train Model**: trains an LBPH recognizer.  
+    - **Mark Attendance**: live recognition via webcam, records to CSV.  
+    - **View Attendance**: preview and download attendance CSVs.
+    """)
